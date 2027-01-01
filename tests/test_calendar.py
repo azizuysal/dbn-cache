@@ -361,6 +361,19 @@ class TestCalendarModule:
         assert date(2024, 1, 13) not in days  # Saturday
         assert date(2024, 1, 14) not in days  # Sunday
 
+    def test_cme_includes_sunday_globex_open_and_excludes_closed_sunday(self) -> None:
+        from dbn_cache.calendar import is_trading_day, iter_trading_days
+
+        # Sunday 2024-01-14 opens Monday's session at 23:00 UTC.
+        assert is_trading_day(date(2024, 1, 14), "GLBX.MDP3") is True
+        days = list(
+            iter_trading_days(date(2024, 1, 12), date(2024, 1, 15), "GLBX.MDP3")
+        )
+        assert date(2024, 1, 13) not in days
+        assert date(2024, 1, 14) in days
+        # Sunday 2023-12-31 precedes closed New Year's Day (no evening open).
+        assert is_trading_day(date(2023, 12, 31), "GLBX.MDP3") is False
+
     def test_get_session_close_normal_day(self) -> None:
         """Get session close time for normal day."""
         from dbn_cache.calendar import get_session_close

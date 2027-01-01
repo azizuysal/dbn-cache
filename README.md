@@ -184,9 +184,6 @@ eval "$(dbn completions bash)"
 
 # Fish
 dbn completions fish > ~/.config/fish/completions/dbn.fish
-
-# PowerShell (Windows)
-dbn completions powershell >> $PROFILE
 ```
 
 ## Cancellation & Error Handling

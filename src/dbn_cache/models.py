@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum, auto
 from pathlib import Path
 
@@ -143,6 +143,10 @@ class UpdateAllResult:
         return len(self.errors) > 0
 
 
+_EPOCH = date(1970, 1, 1)
+_NS_PER_DAY = 86_400 * 1_000_000_000
+
+
 class CachedData:
     """Wrapper for cached parquet files with multi-library access."""
 
@@ -171,20 +175,36 @@ class CachedData:
         if "ts_event" not in schema:
             return lf
 
-        # ts_event is in nanoseconds since UNIX epoch
-        # Convert dates to nanosecond timestamps
-        # end date is inclusive, so we need to include the entire day
-        if self._start is not None:
-            start_ns = int(
-                datetime.combine(self._start, datetime.min.time()).timestamp() * 1e9
-            )
-            lf = lf.filter(pl.col("ts_event") >= start_ns)
+        col_type = schema["ts_event"]
 
-        if self._end is not None:
-            # End of day (23:59:59.999999999) for inclusive end date
-            end_dt = datetime.combine(self._end, datetime.min.time())
-            end_ns = int((end_dt.timestamp() + 86400) * 1e9) - 1
-            lf = lf.filter(pl.col("ts_event") <= end_ns)
+        if isinstance(col_type, pl.Datetime):
+            if self._start is not None:
+                start_dt = datetime(
+                    self._start.year,
+                    self._start.month,
+                    self._start.day,
+                    tzinfo=UTC if col_type.time_zone is not None else None,
+                )
+                lf = lf.filter(pl.col("ts_event") >= pl.lit(start_dt).cast(col_type))
+
+            if self._end is not None:
+                next_day = self._end + timedelta(days=1)
+                end_dt = datetime(
+                    next_day.year,
+                    next_day.month,
+                    next_day.day,
+                    tzinfo=UTC if col_type.time_zone is not None else None,
+                )
+                lf = lf.filter(pl.col("ts_event") < pl.lit(end_dt).cast(col_type))
+        elif col_type == pl.Int64 or col_type == pl.UInt64:
+            # ts_event is in nanoseconds since UNIX epoch (UTC)
+            if self._start is not None:
+                start_ns = (self._start - _EPOCH).days * _NS_PER_DAY
+                lf = lf.filter(pl.col("ts_event") >= start_ns)
+
+            if self._end is not None:
+                end_exclusive_ns = ((self._end - _EPOCH).days + 1) * _NS_PER_DAY
+                lf = lf.filter(pl.col("ts_event") < end_exclusive_ns)
 
         return lf
 

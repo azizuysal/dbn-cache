@@ -242,8 +242,31 @@ class TestGenerateQuarterlyContracts:
         assert contracts == ["ZNH24", "ZNM24", "ZNU24", "ZNZ24"]
 
     def test_metals_contracts(self) -> None:
+        from dbn_cache.futures import generate_contracts
+
         contracts = generate_quarterly_contracts("GC", 2024, 2024)
         assert contracts == ["GCH24", "GCM24", "GCU24", "GCZ24"]
+        assert generate_contracts("GC", 2024, 2024) == [
+            "GCG24",
+            "GCJ24",
+            "GCM24",
+            "GCQ24",
+            "GCV24",
+            "GCZ24",
+        ]
+        assert generate_contracts("PL", 2024, 2024) == [
+            "PLF24",
+            "PLJ24",
+            "PLN24",
+            "PLV24",
+        ]
+        assert generate_contracts("SI", 2024, 2024) == [
+            "SIH24",
+            "SIK24",
+            "SIN24",
+            "SIU24",
+            "SIZ24",
+        ]
 
     def test_unsupported_root_raises(self) -> None:
         with pytest.raises(ValueError, match="not a supported futures root"):
@@ -273,19 +296,26 @@ class TestGetExpirationDate:
         assert es_exp == mes_exp
 
     def test_all_equity_index_same_rules(self) -> None:
-        # All equity index futures should have same expiration
+        from dbn_cache.futures import NIKKEI_FUTURES
+
+        # US equity index futures follow 3rd-Friday expiration; Nikkei uses 2nd Friday.
         expirations = {
-            get_expiration_date(root, 3, 2025) for root in EQUITY_INDEX_FUTURES
+            get_expiration_date(root, 3, 2025)
+            for root in EQUITY_INDEX_FUTURES - NIKKEI_FUTURES
         }
-        assert len(expirations) == 1  # All should be the same date
+        assert len(expirations) == 1
+        assert get_expiration_date("NKD", 3, 2025) == date(2025, 3, 13)
+        assert get_expiration_date("NIY", 3, 2025) == date(2025, 3, 13)
 
     def test_treasury_expiration(self) -> None:
-        # March 2025: Last business day is March 31
-        # 7 business days before = around March 20
+        # March 2025: Last business day is March 31.
+        # ZN/ZB/UB expire 7 business days prior; ZF/ZT expire on the last business day.
         exp = get_expiration_date("ZN", 3, 2025)
-        # Should be 7 business days before last business day of March
         assert exp.month == 3
         assert exp.year == 2025
+        assert exp < date(2025, 3, 31)
+        assert get_expiration_date("ZF", 3, 2025) == date(2025, 3, 31)
+        assert get_expiration_date("ZT", 3, 2025) == date(2025, 3, 31)
 
     def test_metals_expiration(self) -> None:
         # April 2025: Last business day is April 30
@@ -444,8 +474,10 @@ class TestGetNextContract:
     def test_treasury_contract(self) -> None:
         assert get_next_contract("ZNH25") == "ZNM25"
 
-    def test_metals_quarterly_contract(self) -> None:
-        assert get_next_contract("GCM25") == "GCU25"
+    def test_metals_active_contract(self) -> None:
+        assert get_next_contract("GCM25") == "GCQ25"
+        assert get_next_contract("PLF25") == "PLJ25"
+        assert get_next_contract("SIH25") == "SIK25"
 
     def test_non_quarterly_month(self) -> None:
         assert get_next_contract("GCJ25") == "GCM25"
@@ -495,8 +527,8 @@ class TestGetFrontMonthContract:
         assert result == "ZNH25"
 
     def test_metals(self) -> None:
-        result = get_front_month_contract("GC", date(2025, 1, 15))
-        assert result == "GCH25"
+        assert get_front_month_contract("GC", date(2025, 1, 15)) == "GCG25"
+        assert get_front_month_contract("PL", date(2025, 2, 1)) == "PLJ25"
 
     def test_defaults_to_today(self) -> None:
         result = get_front_month_contract("NQ")

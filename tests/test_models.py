@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import polars as pl
@@ -116,11 +116,13 @@ class TestCachedData:
         assert "2 files" in repr(data)
 
     def test_date_filtering_single_day(self, tmp_path: Path) -> None:
-        # Create test data with ts_event in nanoseconds since epoch
+        # Create test data with ts_event in nanoseconds since epoch (UTC)
         # Dec 14, 15, 16 2021 at midnight UTC
-        dec_14_ns = int(datetime(2021, 12, 14).timestamp() * 1e9)
-        dec_15_ns = int(datetime(2021, 12, 15).timestamp() * 1e9)
-        dec_16_ns = int(datetime(2021, 12, 16).timestamp() * 1e9)
+        epoch = date(1970, 1, 1)
+        ns_per_day = 86_400 * 1_000_000_000
+        dec_14_ns = (date(2021, 12, 14) - epoch).days * ns_per_day
+        dec_15_ns = (date(2021, 12, 15) - epoch).days * ns_per_day
+        dec_16_ns = (date(2021, 12, 16) - epoch).days * ns_per_day
 
         df = pl.DataFrame(
             {
@@ -138,11 +140,13 @@ class TestCachedData:
         assert result["price"][0] == 101.0
 
     def test_date_filtering_range(self, tmp_path: Path) -> None:
-        # Create test data spanning a month
+        # Create test data spanning a month (UTC)
         timestamps: list[int] = []
         prices: list[float] = []
+        epoch = date(1970, 1, 1)
+        ns_per_day = 86_400 * 1_000_000_000
         for day in range(1, 31):
-            ts = int(datetime(2021, 12, day, 12, 0, 0).timestamp() * 1e9)
+            ts = (date(2021, 12, day) - epoch).days * ns_per_day + 12 * 3_600 * 10**9
             timestamps.append(ts)
             prices.append(float(day))
 
@@ -158,7 +162,7 @@ class TestCachedData:
         assert result["price"].max() == 20.0
 
     def test_date_filtering_no_filter(self, tmp_path: Path) -> None:
-        ts = int(datetime(2021, 12, 15).timestamp() * 1e9)
+        ts = (date(2021, 12, 15) - date(1970, 1, 1)).days * 86_400 * 10**9
         df = pl.DataFrame({"ts_event": [ts], "price": [100.0]})
         path = tmp_path / "test.parquet"
         df.write_parquet(path)
@@ -179,9 +183,11 @@ class TestCachedData:
         assert result.shape[0] == 3  # All rows returned
 
     def test_date_filtering_pandas(self, tmp_path: Path) -> None:
-        dec_14_ns = int(datetime(2021, 12, 14).timestamp() * 1e9)
-        dec_15_ns = int(datetime(2021, 12, 15).timestamp() * 1e9)
-        dec_16_ns = int(datetime(2021, 12, 16).timestamp() * 1e9)
+        epoch = date(1970, 1, 1)
+        ns_per_day = 86_400 * 1_000_000_000
+        dec_14_ns = (date(2021, 12, 14) - epoch).days * ns_per_day
+        dec_15_ns = (date(2021, 12, 15) - epoch).days * ns_per_day
+        dec_16_ns = (date(2021, 12, 16) - epoch).days * ns_per_day
 
         df = pl.DataFrame(
             {
@@ -196,3 +202,98 @@ class TestCachedData:
         pdf = data.to_pandas()
         assert len(pdf) == 1
         assert pdf["price"].iloc[0] == 101.0
+
+    def test_date_filtering_datetime_ns_utc(self, tmp_path: Path) -> None:
+        epoch = date(1970, 1, 1)
+        ns_per_day = 86_400 * 1_000_000_000
+        day_start = (date(2024, 3, 10) - epoch).days * ns_per_day
+        next_day_start = day_start + ns_per_day
+        df = pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [
+                        day_start - 1,
+                        day_start,
+                        next_day_start - 1,
+                        next_day_start,
+                    ],
+                    dtype=pl.Int64,
+                ).cast(pl.Datetime("ns", "UTC")),
+                "price": [99.0, 100.0, 101.0, 102.0],
+            }
+        )
+        path = tmp_path / "utc_ns.parquet"
+        df.write_parquet(path)
+
+        data = CachedData([path], start=date(2024, 3, 10), end=date(2024, 3, 10))
+        assert data.to_polars().collect()["price"].to_list() == [100.0, 101.0]
+        assert data.to_pandas()["price"].tolist() == [100.0, 101.0]
+
+    def test_date_filtering_datetime_naive_and_us_utc(self, tmp_path: Path) -> None:
+        naive_df = pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [
+                        datetime(2024, 3, 9, 23, 59, 59),
+                        datetime(2024, 3, 10, 0, 0, 0),
+                        datetime(2024, 3, 10, 23, 59, 59),
+                        datetime(2024, 3, 11, 0, 0, 0),
+                    ]
+                ).cast(pl.Datetime("ns")),
+                "price": [1.0, 2.0, 3.0, 4.0],
+            }
+        )
+        naive_path = tmp_path / "naive_ns.parquet"
+        naive_df.write_parquet(naive_path)
+
+        naive_data = CachedData(
+            [naive_path], start=date(2024, 3, 10), end=date(2024, 3, 10)
+        )
+        assert naive_data.to_polars().collect()["price"].to_list() == [2.0, 3.0]
+
+        us_df = pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [
+                        datetime(2024, 3, 9, 23, 59, 59, 999999, tzinfo=UTC),
+                        datetime(2024, 3, 10, 0, 0, 0, tzinfo=UTC),
+                        datetime(2024, 3, 10, 23, 59, 59, 999999, tzinfo=UTC),
+                        datetime(2024, 3, 11, 0, 0, 0, tzinfo=UTC),
+                    ]
+                ).cast(pl.Datetime("us", "UTC")),
+                "price": [1.0, 2.0, 3.0, 4.0],
+            }
+        )
+        us_path = tmp_path / "utc_us.parquet"
+        us_df.write_parquet(us_path)
+
+        us_data = CachedData([us_path], start=date(2024, 3, 10), end=date(2024, 3, 10))
+        assert us_data.to_polars().collect()["price"].to_list() == [2.0, 3.0]
+
+    def test_date_filtering_int64_dst_and_nanosecond_precision(
+        self, tmp_path: Path
+    ) -> None:
+        # 2024-03-10 is US DST spring-forward; UTC day boundaries stay exact 24h.
+        epoch = date(1970, 1, 1)
+        ns_per_day = 86_400 * 1_000_000_000
+        day_start = (date(2024, 3, 10) - epoch).days * ns_per_day
+        next_day_start = day_start + ns_per_day
+        df = pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [
+                        day_start - 1,
+                        day_start,
+                        next_day_start - 1,
+                        next_day_start,
+                    ],
+                    dtype=pl.Int64,
+                ),
+                "price": [1.0, 2.0, 3.0, 4.0],
+            }
+        )
+        path = tmp_path / "int64_dst.parquet"
+        df.write_parquet(path)
+
+        data = CachedData([path], start=date(2024, 3, 10), end=date(2024, 3, 10))
+        assert data.to_polars().collect()["price"].to_list() == [2.0, 3.0]

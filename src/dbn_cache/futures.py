@@ -44,6 +44,8 @@ MONTH_CODES: dict[str, int] = {
 QUARTERLY_MONTHS = (3, 6, 9, 12)  # H, M, U, Z
 
 # Supported product roots by expiration rule
+NIKKEI_FUTURES: frozenset[str] = frozenset({"NKD", "NIY"})
+
 EQUITY_INDEX_FUTURES: frozenset[str] = frozenset(
     {
         "ES",  # E-mini S&P 500
@@ -59,6 +61,8 @@ EQUITY_INDEX_FUTURES: frozenset[str] = frozenset(
         "NIY",  # Nikkei 225 (Yen-denominated)
     }
 )
+
+SHORT_TREASURY_FUTURES: frozenset[str] = frozenset({"ZF", "ZT"})
 
 TREASURY_FUTURES: frozenset[str] = frozenset(
     {
@@ -79,6 +83,15 @@ METAL_FUTURES: frozenset[str] = frozenset(
         "PA",  # Palladium
     }
 )
+
+# Active delivery months per product root (defaults to QUARTERLY_MONTHS)
+CONTRACT_MONTHS: dict[str, tuple[int, ...]] = {
+    "GC": (2, 4, 6, 8, 10, 12),  # G, J, M, Q, V, Z
+    "SI": (3, 5, 7, 9, 12),  # H, K, N, U, Z
+    "HG": (3, 5, 7, 9, 12),  # H, K, N, U, Z
+    "PL": (1, 4, 7, 10),  # F, J, N, V
+    "PA": QUARTERLY_MONTHS,  # H, M, U, Z
+}
 
 ALL_SUPPORTED_ROOTS: frozenset[str] = (
     EQUITY_INDEX_FUTURES | TREASURY_FUTURES | METAL_FUTURES
@@ -218,6 +231,40 @@ def is_supported_root(symbol: str) -> bool:
 
 # Reverse mapping: month number to code
 MONTH_TO_CODE: dict[int, str] = {v: k for k, v in MONTH_CODES.items()}
+
+
+def get_contract_months(root: str) -> tuple[int, ...]:
+    """Return active delivery months for a supported futures root."""
+    root = root.upper()
+    if root not in ALL_SUPPORTED_ROOTS:
+        supported = sorted(ALL_SUPPORTED_ROOTS)
+        msg = f"'{root}' is not a supported futures root. Supported: {supported}"
+        raise ValueError(msg)
+    return CONTRACT_MONTHS.get(root, QUARTERLY_MONTHS)
+
+
+def generate_contracts(
+    root: str,
+    from_year: int,
+    to_year: int | None = None,
+) -> list[str]:
+    """Generate active contract symbols for a root over a year range."""
+    root = root.upper()
+    months = get_contract_months(root)
+
+    if to_year is None:
+        from .utils import utc_today
+
+        to_year = utc_today().year
+
+    contracts: list[str] = []
+    for year in range(from_year, to_year + 1):
+        year_suffix = year % 100
+        for month in months:
+            month_code = MONTH_TO_CODE[month]
+            contracts.append(f"{root}{month_code}{year_suffix:02d}")
+
+    return contracts
 
 
 def generate_quarterly_contracts(
@@ -377,6 +424,17 @@ def _metals_expiration(month: int, year: int) -> date:
     return _business_days_before(last_bday, 2)  # 3rd last = 2 days before last
 
 
+def _nikkei_expiration(month: int, year: int) -> date:
+    """Calculate CME Nikkei 225 (NKD/NIY) futures expiration.
+
+    Rule: business day preceding the 2nd Friday of the contract month.
+    """
+    first_day = date(year, month, 1)
+    days_until_friday = (4 - first_day.weekday()) % 7
+    second_friday = first_day + timedelta(days=days_until_friday) + timedelta(weeks=1)
+    return _business_days_before(second_friday, 1)
+
+
 def get_expiration_date(root: str, month: int, year: int) -> date:
     """Calculate the expiration date for a futures contract.
 
@@ -391,8 +449,12 @@ def get_expiration_date(root: str, month: int, year: int) -> date:
     Raises:
         ValueError: If root is not a supported product
     """
-    if root in EQUITY_INDEX_FUTURES:
+    if root in NIKKEI_FUTURES:
+        return _nikkei_expiration(month, year)
+    elif root in EQUITY_INDEX_FUTURES:
         return _third_friday(month, year)
+    elif root in SHORT_TREASURY_FUTURES:
+        return _last_business_day(month, year)
     elif root in TREASURY_FUTURES:
         return _treasury_expiration(month, year)
     elif root in METAL_FUTURES:
@@ -402,69 +464,32 @@ def get_expiration_date(root: str, month: int, year: int) -> date:
         raise ValueError(msg)
 
 
-def _previous_quarterly_month(month: int, year: int) -> tuple[int, int]:
-    """Get the previous quarterly contract month.
-
-    Quarterly months are March (H), June (M), September (U), December (Z).
-
-    Args:
-        month: Current contract month (1-12)
-        year: Current contract year
-
-    Returns:
-        Tuple of (previous_month, previous_year)
-
-    Example:
-        >>> _previous_quarterly_month(3, 2025)  # H25 -> Z24
-        (12, 2024)
-        >>> _previous_quarterly_month(6, 2025)  # M25 -> H25
-        (3, 2025)
-    """
-    # Find the previous quarterly month
-    quarter_months = list(QUARTERLY_MONTHS)
-    if month in quarter_months:
-        idx = quarter_months.index(month)
-        if idx == 0:
-            # March -> previous December
-            return 12, year - 1
-        else:
-            return quarter_months[idx - 1], year
-    else:
-        # Non-quarterly month: find the most recent quarterly month before it
-        for q in reversed(quarter_months):
-            if q < month:
-                return q, year
-        # If month is before March, previous is December of last year
-        return 12, year - 1
+def _previous_contract_month(root: str, month: int, year: int) -> tuple[int, int]:
+    """Get the previous active contract month for a product root."""
+    months = get_contract_months(root)
+    for m in reversed(months):
+        if m < month:
+            return m, year
+    return months[-1], year - 1
 
 
-def _next_quarterly_month(month: int, year: int) -> tuple[int, int]:
-    """Get the next quarterly contract month after the given month.
-
-    Quarterly months are March (H), June (M), September (U), December (Z).
-    Handles both quarterly and non-quarterly input months.
-
-    Args:
-        month: Current contract month (1-12)
-        year: Current contract year
-
-    Returns:
-        Tuple of (next_month, next_year)
-    """
-    for q in QUARTERLY_MONTHS:
-        if q > month:
-            return q, year
-    return 3, year + 1
+def _next_contract_month(root: str, month: int, year: int) -> tuple[int, int]:
+    """Get the next active contract month for a product root."""
+    months = get_contract_months(root)
+    for m in months:
+        if m > month:
+            return m, year
+    return months[0], year + 1
 
 
 def get_next_contract(symbol: str) -> str:
-    """Get the next quarterly contract after the given one.
+    """Get the next active contract after the given one.
 
     Args:
-        symbol: Futures contract symbol (e.g., "NQH25", "MNQH26")
+        symbol: Futures contract symbol (e.g., "NQH25", "GCM25")
 
     Returns:
-        Next quarterly contract symbol (e.g., "NQM25", "MNQM26")
+        Next active contract symbol (e.g., "NQM25", "GCQ25")
 
     Raises:
         ValueError: If symbol cannot be parsed or product is not supported.
@@ -477,7 +502,7 @@ def get_next_contract(symbol: str) -> str:
         )
         raise ValueError(msg)
 
-    next_month, next_year = _next_quarterly_month(month, year)
+    next_month, next_year = _next_contract_month(root, month, year)
     month_code = MONTH_TO_CODE[next_month]
     year_suffix = next_year % 100
     return f"{root}{month_code}{year_suffix:02d}"
@@ -489,10 +514,10 @@ def get_front_month_contract(
 ) -> str:
     """Get the current front-month contract for a futures root.
 
-    The front month is the nearest quarterly contract that hasn't expired yet.
+    The front month is the nearest active contract that hasn't expired yet.
 
     Args:
-        root: Futures root symbol (e.g., "NQ", "ES", "MNQ")
+        root: Futures root symbol (e.g., "NQ", "ES", "GC")
         as_of: Reference date (defaults to today UTC)
 
     Returns:
@@ -502,28 +527,20 @@ def get_front_month_contract(
         ValueError: If root is not a supported futures root.
     """
     root = root.upper()
-    if root not in ALL_SUPPORTED_ROOTS:
-        supported = sorted(ALL_SUPPORTED_ROOTS)
-        msg = f"'{root}' is not a supported futures root. Supported: {supported}"
-        raise ValueError(msg)
+    months = get_contract_months(root)
 
     if as_of is None:
         from .utils import utc_today
 
         as_of = utc_today()
 
-    year = as_of.year
-    for offset_quarters in range(8):
-        quarter_idx = offset_quarters % 4
-        year_offset = offset_quarters // 4
-        month = QUARTERLY_MONTHS[quarter_idx]
-        check_year = year + year_offset
-
-        expiration = get_expiration_date(root, month, check_year)
-        if expiration >= as_of:
-            month_code = MONTH_TO_CODE[month]
-            year_suffix = check_year % 100
-            return f"{root}{month_code}{year_suffix:02d}"
+    for check_year in (as_of.year, as_of.year + 1):
+        for month in months:
+            expiration = get_expiration_date(root, month, check_year)
+            if expiration >= as_of:
+                month_code = MONTH_TO_CODE[month]
+                year_suffix = check_year % 100
+                return f"{root}{month_code}{year_suffix:02d}"
 
     msg = f"Could not determine front-month contract for {root}"
     raise ValueError(msg)
@@ -577,8 +594,8 @@ def get_contract_dates(
     # End date is this contract's expiration
     end = get_expiration_date(root, month, year)
 
-    # Start date is previous contract's expiration minus rollover buffer
-    prev_month, prev_year = _previous_quarterly_month(month, year)
+    # Start date is previous active contract's expiration minus rollover buffer
+    prev_month, prev_year = _previous_contract_month(root, month, year)
     prev_expiry = get_expiration_date(root, prev_month, prev_year)
     start = prev_expiry - timedelta(days=rollover_days)
 

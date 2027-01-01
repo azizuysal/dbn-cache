@@ -19,8 +19,10 @@ if TYPE_CHECKING:
         PartialCacheError,
     )
     from .futures import (
+        generate_contracts,
         generate_quarterly_contracts,
         get_contract_dates,
+        get_contract_months,
         get_expiration_date,
         get_front_month_contract,
         get_next_contract,
@@ -57,8 +59,10 @@ __all__ = [
     "DownloadProgress",
     "DownloadStatus",
     "EmptyDataError",
+    "generate_contracts",
     "generate_quarterly_contracts",
     "get_contract_dates",
+    "get_contract_months",
     "get_expiration_date",
     "get_front_month_contract",
     "get_next_contract",
@@ -94,8 +98,10 @@ def __getattr__(name: str):
 
         return getattr(exceptions, name)
     if name in (
+        "generate_contracts",
         "generate_quarterly_contracts",
         "get_contract_dates",
+        "get_contract_months",
         "get_expiration_date",
         "get_front_month_contract",
         "get_next_contract",

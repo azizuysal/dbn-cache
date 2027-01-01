@@ -66,25 +66,31 @@ def _import_client() -> type:
 def _import_futures() -> dict[str, Any]:
     """Lazy import futures module functions."""
     from .futures import (
+        generate_contracts,
         generate_quarterly_contracts,
         get_contract_dates,
+        get_contract_months,
         get_expiration_date,
         get_front_month_contract,
         get_next_contract,
         is_supported_contract,
         is_supported_root,
         parse_contract_symbol,
+        to_databento_symbol,
     )
 
     return {
+        "generate_contracts": generate_contracts,
         "generate_quarterly_contracts": generate_quarterly_contracts,
         "get_contract_dates": get_contract_dates,
+        "get_contract_months": get_contract_months,
         "get_expiration_date": get_expiration_date,
         "get_front_month_contract": get_front_month_contract,
         "get_next_contract": get_next_contract,
         "is_supported_contract": is_supported_contract,
         "is_supported_root": is_supported_root,
         "parse_contract_symbol": parse_contract_symbol,
+        "to_databento_symbol": to_databento_symbol,
     }
 
 
@@ -427,7 +433,7 @@ def download(
     is_supported_contract = futures["is_supported_contract"]
     is_supported_root = futures["is_supported_root"]
     get_contract_dates = futures["get_contract_dates"]
-    generate_quarterly_contracts = futures["generate_quarterly_contracts"]
+    generate_contracts = futures["generate_contracts"]
     has_lookahead_bias = utils["has_lookahead_bias"]
     utc_today = utils["utc_today"]
     CacheStatus = models["CacheStatus"]
@@ -463,7 +469,7 @@ def download(
             )
             sys.exit(1)
 
-        all_contracts = generate_quarterly_contracts(symbol, from_year, to_year)
+        all_contracts = generate_contracts(symbol, from_year, to_year)
         yesterday = utc_today() - timedelta(days=1)
 
         # Filter out contracts whose data is not yet available
@@ -919,7 +925,7 @@ def update(
             if schema:
                 matches = [m for m in matches if m.schema_ == schema]
 
-        expired_contracts: dict[str, list[str]] = {}
+        expired_contracts: dict[tuple[str, str], list[str]] = {}
 
         for item in matches:
             if not is_supported_contract(item.symbol):
@@ -941,17 +947,21 @@ def update(
                 continue
 
             successor_cached = any(
-                c.symbol == successor and c.schema_ == item.schema_ for c in all_cached
+                c.symbol == successor
+                and c.schema_ == item.schema_
+                and c.dataset == item.dataset
+                for c in all_cached
             )
             if successor_cached:
                 continue
 
-            if successor not in expired_contracts:
-                expired_contracts[successor] = []
-            if item.schema_ not in expired_contracts[successor]:
-                expired_contracts[successor].append(item.schema_)
+            key = (successor, item.dataset)
+            if key not in expired_contracts:
+                expired_contracts[key] = []
+            if item.schema_ not in expired_contracts[key]:
+                expired_contracts[key].append(item.schema_)
 
-        for successor, schemas in sorted(expired_contracts.items()):
+        for (successor, item_dataset), schemas in sorted(expired_contracts.items()):
             try:
                 start, expiration = get_contract_dates_fn(successor)
                 yesterday = utc_today() - timedelta(days=1)
@@ -966,7 +976,7 @@ def update(
                     )
                     try:
                         _do_download(
-                            cache, successor, schema_name, start, end, "GLBX.MDP3"
+                            cache, successor, schema_name, start, end, item_dataset
                         )
                         rolled_count += 1
                     except KeyboardInterrupt:
@@ -1105,10 +1115,11 @@ def _group_futures_contracts(
             _, first_month, first_year = parse_contract_symbol(first)
             _, last_month, last_year = parse_contract_symbol(last)
 
-            # Count expected quarterly contracts
+            # Count expected active contracts
             expected_count = 0
+            months = futures["get_contract_months"](root)
             for year in range(first_year, last_year + 1):
-                for month in (3, 6, 9, 12):
+                for month in months:
                     if (year == first_year and month < first_month) or (
                         year == last_year and month > last_month
                     ):
@@ -1331,11 +1342,18 @@ def _list_verbose(
 def cost(symbol: str, schema: str, start: date, end: date, dataset: str) -> None:
     """Estimate download cost."""
     DatabentoClient = _import_client()
+    futures = _import_futures()
 
     symbol = _canonicalize_symbol(symbol)
+    api_symbol = (
+        futures["to_databento_symbol"](symbol)
+        if futures["is_supported_contract"](symbol)
+        else symbol
+    )
+    api_end = end + timedelta(days=1)
     try:
         client = DatabentoClient()
-        estimated = client.get_cost(symbol, schema, start, end, dataset)
+        estimated = client.get_cost(api_symbol, schema, start, api_end, dataset)
         console.print(f"Estimated cost: [green]${estimated:.2f}[/green]")
     except MissingAPIKeyError:
         console.print(
@@ -1439,10 +1457,15 @@ def verify(
                     f"missing files for {missing_str}"
                 )
                 if fix:
-                    cache.clear_cache(
-                        item.symbol, item.schema_, r.start, r.end, item.dataset
+                    cache.prune_metadata_ranges(
+                        item.symbol,
+                        item.schema_,
+                        check.missing_ranges,
+                        item.dataset,
                     )
-                    console.print("  [yellow]→ Cleared stale metadata[/yellow]")
+                    console.print(
+                        "  [yellow]→ Pruned missing range from metadata[/yellow]"
+                    )
 
     if issues_found == 0:
         console.print(f"[green]✓[/green] All {len(all_cached)} cached items verified")
@@ -1552,8 +1575,9 @@ def symbols() -> None:
 
 
 @main.command()
-@click.argument("shell", type=click.Choice(["bash", "zsh", "fish", "powershell"]))
-def completions(shell: str) -> None:
+@click.argument("shell", type=click.Choice(["bash", "zsh", "fish"]))
+@click.pass_context
+def completions(ctx: click.Context, shell: str) -> None:
     """Generate shell completion script.
 
     \b
@@ -1561,18 +1585,21 @@ def completions(shell: str) -> None:
       eval "$(dbn completions zsh)"   # Add to .zshrc
       eval "$(dbn completions bash)"  # Add to .bashrc
       dbn completions fish > ~/.config/fish/completions/dbn.fish
-
-    \b
-    Usage (Windows PowerShell):
-      dbn completions powershell >> $PROFILE
     """
-    import os
-    import subprocess
+    from click.shell_completion import get_completion_class
 
-    env = os.environ.copy()
-    env["_DBN_COMPLETE"] = f"{shell}_source"
-    result = subprocess.run(["dbn"], env=env, capture_output=True, text=True)
-    click.echo(result.stdout, nl=False)
+    root_name = ctx.find_root().info_name or ""
+    if root_name.endswith(".exe"):
+        root_name = root_name[:-4]
+    prog_name = root_name if root_name in {"dbn", "dbn-cache"} else "dbn"
+    complete_name = prog_name.replace("-", "_").replace(".", "_")
+    complete_var = f"_{complete_name}_COMPLETE".upper()
+
+    comp_cls = get_completion_class(shell)
+    if comp_cls is None:
+        raise click.ClickException(f"Shell '{shell}' is not supported.")
+    comp = comp_cls(main, {}, prog_name, complete_var)
+    click.echo(comp.source(), nl=False)
 
 
 @main.command()

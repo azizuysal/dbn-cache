@@ -36,7 +36,7 @@ class DatabentoClient:
             symbol: Symbol to fetch (e.g., 'ES.c.0', 'ESZ24')
             schema: Data schema (e.g., 'ohlcv-1m', 'trades')
             start: Start date (inclusive)
-            end: End date (inclusive)
+            end: End date (exclusive, matching the Databento API)
             dataset: Databento dataset (default: GLBX.MDP3 for CME)
             stype: Symbol type. Auto-detected if not provided.
 
@@ -71,6 +71,14 @@ class DatabentoClient:
         stype: str | None = None,
     ) -> float:
         """Estimate cost before downloading.
+
+        Args:
+            symbol: Symbol to estimate (Databento API format)
+            schema: Data schema (e.g., 'ohlcv-1m', 'trades')
+            start: Start date (inclusive)
+            end: End date (exclusive, matching the Databento API)
+            dataset: Databento dataset (default: GLBX.MDP3 for CME)
+            stype: Symbol type. Auto-detected if not provided.
 
         Returns:
             Estimated cost in USD.

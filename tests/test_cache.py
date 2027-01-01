@@ -269,6 +269,92 @@ class TestClearCacheMetadata:
         assert len(ranges) == 1
         assert ranges[0]["start"] == "2024-02-01"
 
+    def test_clear_sub_month_ohlcv_removes_entire_month_from_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        cache = DataCache(cache_dir=tmp_path)
+        base_path = tmp_path / "GLBX.MDP3" / "ES_c_0" / "ohlcv-1m"
+        (base_path / "2024").mkdir(parents=True)
+        for m in (1, 2):
+            pl.DataFrame({"a": [1]}).write_parquet(
+                base_path / "2024" / f"{m:02d}.parquet"
+            )
+        meta = SymbolMeta(
+            dataset="GLBX.MDP3",
+            symbol="ES.c.0",
+            stype="continuous",
+            schema="ohlcv-1m",
+            ranges=[DateRange(start=date(2024, 1, 1), end=date(2024, 2, 29))],
+            updated_at=datetime.now(),
+        )
+        meta_path = base_path / "meta.json"
+        with meta_path.open("w") as f:
+            json.dump(meta.model_dump(by_alias=True), f, default=str)
+
+        assert (
+            cache.clear_cache(
+                "ES.c.0", "ohlcv-1m", date(2024, 1, 15), date(2024, 1, 20)
+            )
+            == 1
+        )
+        assert not (base_path / "2024" / "01.parquet").exists()
+        updated = json.loads(meta_path.read_text())
+        assert updated["ranges"] == [{"start": "2024-02-01", "end": "2024-02-29"}]
+        assert (
+            cache.clear_cache(
+                "ES.c.0", "ohlcv-1m", date(2024, 2, 20), date(2024, 2, 10)
+            )
+            == 0
+        )
+
+    def test_incremental_meta_preserves_quality_issues_and_update_infers_dataset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dbn_cache.models import ContractSpecs, DataQualityIssue
+
+        cache = DataCache(cache_dir=tmp_path)
+        base_path = tmp_path / "XNAS.ITCH" / "AAPL" / "ohlcv-1d"
+        (base_path / "2024").mkdir(parents=True)
+        pl.DataFrame({"ts_event": [1]}).write_parquet(base_path / "2024" / "01.parquet")
+        meta = SymbolMeta(
+            dataset="XNAS.ITCH",
+            symbol="AAPL",
+            stype="raw_symbol",
+            schema="ohlcv-1d",
+            ranges=[DateRange(start=date(2024, 1, 1), end=date(2024, 1, 31))],
+            updated_at=datetime.now(),
+            contract_specs=ContractSpecs(multiplier=1.0, currency="USD"),
+            quality_issues=[
+                DataQualityIssue(
+                    date=date(2024, 1, 10),
+                    issue_type="degraded",
+                    message="test warning",
+                )
+            ],
+        )
+        with (base_path / "meta.json").open("w") as f:
+            json.dump(meta.model_dump(by_alias=True), f, default=str)
+
+        def fake_dl(
+            symbol: str,
+            schema: str,
+            start: date,
+            end: date,
+            dataset: str,
+            dest: Path,
+        ) -> None:
+            assert dataset == "XNAS.ITCH"
+            pl.DataFrame({"ts_event": [2]}).write_parquet(dest)
+
+        monkeypatch.setattr(cache, "_download_partition", fake_dl)
+        updated = cache.update("AAPL", "ohlcv-1d", end=date(2024, 2, 15))
+        assert updated is not None
+        loaded = SymbolMeta.model_validate(
+            json.loads((base_path / "meta.json").read_text())
+        )
+        assert len(loaded.quality_issues) == 1
+        assert loaded.contract_specs == ContractSpecs(multiplier=1.0, currency="USD")
+
 
 class TestGetUpdateRangeExpiredContracts:
     """Test get_update_range respects futures contract expiration."""
@@ -818,3 +904,59 @@ class TestCalendarDateMerging:
         assert len(merged) == 2
         assert merged[0] == (date(2024, 1, 1), date(2024, 1, 15))
         assert merged[1] == (date(2024, 2, 1), date(2024, 2, 28))
+
+
+class TestValidateMetadataGaps:
+    """Test gap preservation and consecutive-month merging."""
+
+    def test_weekend_month_boundary_merges_but_missing_month_stays_split(
+        self, tmp_path: Path
+    ) -> None:
+        import json
+
+        cache = DataCache(cache_dir=tmp_path)
+        base_path = tmp_path / "GLBX.MDP3" / "ES_c_0" / "ohlcv-1m"
+        (base_path / "2024").mkdir(parents=True)
+
+        # May ends Friday 2024-05-31 and June starts Monday 2024-06-03 (merges);
+        # Feb-Apr are missing after January (stays split).
+        pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [datetime(2024, 1, 2, 10, 0), datetime(2024, 1, 31, 16, 0)]
+                ).cast(pl.Datetime("ns"))
+            }
+        ).write_parquet(base_path / "2024" / "01.parquet")
+        pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [datetime(2024, 5, 1, 10, 0), datetime(2024, 5, 31, 16, 0)]
+                ).cast(pl.Datetime("ns"))
+            }
+        ).write_parquet(base_path / "2024" / "05.parquet")
+        pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [datetime(2024, 6, 3, 10, 0), datetime(2024, 6, 28, 16, 0)]
+                ).cast(pl.Datetime("ns"))
+            }
+        ).write_parquet(base_path / "2024" / "06.parquet")
+
+        meta = SymbolMeta(
+            dataset="GLBX.MDP3",
+            symbol="ES.c.0",
+            stype="continuous",
+            schema="ohlcv-1m",
+            ranges=[DateRange(start=date(2024, 1, 1), end=date(2024, 6, 30))],
+            updated_at=datetime.now(),
+        )
+        with (base_path / "meta.json").open("w") as f:
+            json.dump(meta.model_dump(by_alias=True), f, default=str)
+
+        cache.validate_metadata(fix=True)
+        info = cache.info("ES.c.0", "ohlcv-1m")
+        assert info is not None
+        assert info.ranges == [
+            DateRange(start=date(2024, 1, 2), end=date(2024, 1, 31)),
+            DateRange(start=date(2024, 5, 1), end=date(2024, 6, 28)),
+        ]

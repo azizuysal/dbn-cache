@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, timedelta
 from functools import lru_cache
 
 import exchange_calendars as xcals
@@ -68,18 +68,44 @@ def get_calendar_for_dataset(dataset: str) -> xcals.ExchangeCalendar:
 
 
 def is_trading_day(d: date, dataset: str) -> bool:
-    """Check if a date is a trading day for the given dataset.
+    """Check if a UTC calendar date has trading activity for the given dataset.
+
+    For overnight electronic schedules such as CME Globex (CMES), Sunday and
+    post-holiday UTC evenings are included when the following session opens
+    before midnight UTC.
 
     Args:
-        d: Date to check
+        d: Date to check (UTC)
         dataset: Databento dataset name
 
     Returns:
-        True if the market is open (even with early close), False if closed.
+        True if the market trades on that UTC date, False if closed.
     """
     calendar = get_calendar_for_dataset(dataset)
     try:
-        return calendar.is_session(d.isoformat())
+        if calendar.is_session(d.isoformat()):
+            return True
+        next_day = d + timedelta(days=1)
+        try:
+            if (
+                calendar.is_session(next_day.isoformat())
+                and calendar.session_open(next_day.isoformat()).date() <= d
+            ):
+                return True
+        except Exception:
+            pass
+        prev_day = d - timedelta(days=1)
+        try:
+            if calendar.is_session(prev_day.isoformat()):
+                close_date = (
+                    calendar.session_close(prev_day.isoformat())
+                    - timedelta(microseconds=1)
+                ).date()
+                if close_date >= d:
+                    return True
+        except Exception:
+            pass
+        return False
     except Exception as e:
         logger.warning(
             "Calendar is_session lookup failed for %s on %s: %s. Assuming open.",
@@ -146,24 +172,50 @@ def get_session_close(d: date, dataset: str) -> tuple[int, int] | None:
 
 
 def iter_trading_days(start: date, end: date, dataset: str) -> Iterator[date]:
-    """Iterate over trading days in a date range.
+    """Iterate over UTC dates with trading activity in a date range.
 
-    This is the calendar-aware replacement for iter_days() that skips
-    holidays and weekends based on the exchange calendar.
+    Includes overnight session opens (such as CME Globex Sunday 22:00/23:00 UTC)
+    so daily UTC tick partitions capture evening sessions while skipping closed
+    holidays and Saturdays.
 
     Args:
-        start: Start date (inclusive)
-        end: End date (inclusive)
+        start: Start date (inclusive, UTC)
+        end: End date (inclusive, UTC)
         dataset: Databento dataset name
 
     Yields:
-        Each trading day in the range.
+        Each UTC trading date in the range in chronological order.
     """
+    if start > end:
+        return
+
     calendar = get_calendar_for_dataset(dataset)
     try:
-        sessions = calendar.sessions_in_range(start.isoformat(), end.isoformat())
+        days: set[date] = set()
+        sessions = list(calendar.sessions_in_range(start.isoformat(), end.isoformat()))
+        next_day = end + timedelta(days=1)
+        try:
+            if calendar.is_session(next_day.isoformat()):
+                sessions.extend(
+                    calendar.sessions_in_range(
+                        next_day.isoformat(), next_day.isoformat()
+                    )
+                )
+        except Exception:
+            pass
+
         for session in sessions:
-            yield session.date()
+            open_date = calendar.session_open(session).date()
+            close_date = (
+                calendar.session_close(session) - timedelta(microseconds=1)
+            ).date()
+            cur = max(start, open_date)
+            last = min(end, close_date)
+            while cur <= last:
+                days.add(cur)
+                cur += timedelta(days=1)
+
+        yield from sorted(days)
     except Exception as e:
         logger.warning(
             "Calendar sessions_in_range failed for %s (%s to %s): %s. "
@@ -174,8 +226,6 @@ def iter_trading_days(start: date, end: date, dataset: str) -> Iterator[date]:
             e,
         )
         # Fall back to all calendar days if lookup fails
-        from datetime import timedelta
-
         current = start
         while current <= end:
             yield current

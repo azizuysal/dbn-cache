@@ -2,6 +2,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
 from dbn_cache.cli import main
@@ -329,6 +330,41 @@ class TestCliCost:
             )
             assert result.exit_code == 0
             assert "$12.50" in result.output
+            mock_client.get_cost.assert_called_once_with(
+                "ES.c.0",
+                "ohlcv-1m",
+                date(2024, 1, 1),
+                date(2024, 12, 2),
+                "GLBX.MDP3",
+            )
+
+    def test_cost_translates_futures_contract_symbol(self) -> None:
+        runner = CliRunner()
+        with patch("dbn_cache.client.DatabentoClient") as mock_client_cls:
+            mock_client = mock_client_cls.return_value
+            mock_client.get_cost.return_value = 3.25
+
+            result = runner.invoke(
+                main,
+                [
+                    "cost",
+                    "NQH25",
+                    "-s",
+                    "ohlcv-1m",
+                    "--start",
+                    "2025-01-01",
+                    "--end",
+                    "2025-01-01",
+                ],
+            )
+            assert result.exit_code == 0
+            mock_client.get_cost.assert_called_once_with(
+                "NQH5",
+                "ohlcv-1m",
+                date(2025, 1, 1),
+                date(2025, 1, 2),
+                "GLBX.MDP3",
+            )
 
 
 class TestCliUpdate:
@@ -656,3 +692,125 @@ class TestCliUpdateAutoRoll:
             result = runner.invoke(main, ["update", "NQ.c.0"])
             assert result.exit_code == 0
             assert mock_cache.download.call_count == 1
+
+    def test_update_auto_roll_preserves_non_glbx_dataset(self) -> None:
+        runner = CliRunner()
+        with patch("dbn_cache.cache.DataCache") as mock_cache_cls:
+            mock_cache = mock_cache_cls.return_value
+            mock_cache.list_cached.return_value = [
+                CachedDataInfo(
+                    dataset="IFUS.IMPACT",
+                    symbol="NQH25",
+                    schema="ohlcv-1m",
+                    ranges=[DateRange(start=date(2024, 12, 6), end=date(2025, 3, 21))],
+                    size_bytes=1024,
+                ),
+            ]
+            mock_cache.get_update_range.return_value = None
+            mock_cache.check_cache.return_value.status.name = "EMPTY"
+            mock_cache.download.return_value = CachedData([Path("/tmp/test.parquet")])
+
+            result = runner.invoke(main, ["update", "nq"])
+            assert result.exit_code == 0
+            assert mock_cache.download.call_args[0][4] == "IFUS.IMPACT"
+
+
+class TestCliCompletions:
+    def test_completions_generates_zsh_and_rejects_powershell(self) -> None:
+        runner = CliRunner()
+        ok = runner.invoke(main, ["completions", "zsh"])
+        assert ok.exit_code == 0
+        assert "_DBN_COMPLETE" in ok.output
+
+        bad = runner.invoke(main, ["completions", "powershell"])
+        assert bad.exit_code != 0
+
+
+class TestCliVerify:
+    def test_verify_fix_preserves_valid_files_and_splits_missing_month(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+        from datetime import datetime
+
+        import polars as pl
+
+        from dbn_cache.models import SymbolMeta
+
+        monkeypatch.setenv("DATABENTO_CACHE_DIR", str(tmp_path))
+        base_path = tmp_path / "GLBX.MDP3" / "ES_c_0" / "ohlcv-1m"
+        (base_path / "2024").mkdir(parents=True)
+
+        jan_file = base_path / "2024" / "01.parquet"
+        mar_file = base_path / "2024" / "03.parquet"
+        pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [datetime(2024, 1, 2, 10, 0), datetime(2024, 1, 31, 16, 0)]
+                ).cast(pl.Datetime("ns"))
+            }
+        ).write_parquet(jan_file)
+        pl.DataFrame(
+            {
+                "ts_event": pl.Series(
+                    [datetime(2024, 3, 1, 10, 0), datetime(2024, 3, 28, 16, 0)]
+                ).cast(pl.Datetime("ns"))
+            }
+        ).write_parquet(mar_file)
+
+        meta = SymbolMeta(
+            dataset="GLBX.MDP3",
+            symbol="ES.c.0",
+            stype="continuous",
+            schema="ohlcv-1m",
+            ranges=[DateRange(start=date(2024, 1, 1), end=date(2024, 3, 31))],
+            updated_at=datetime.now(),
+        )
+        meta_path = base_path / "meta.json"
+        with meta_path.open("w") as f:
+            json.dump(meta.model_dump(by_alias=True), f, default=str)
+
+        runner = CliRunner()
+        fix_result = runner.invoke(main, ["verify", "--fix"])
+        assert fix_result.exit_code == 0
+        assert jan_file.exists()
+        assert mar_file.exists()
+
+        updated_meta = SymbolMeta.model_validate(json.loads(meta_path.read_text()))
+        assert updated_meta.ranges == [
+            DateRange(start=date(2024, 1, 2), end=date(2024, 1, 31)),
+            DateRange(start=date(2024, 3, 1), end=date(2024, 3, 28)),
+        ]
+
+        recheck = runner.invoke(main, ["verify"])
+        assert recheck.exit_code == 0
+        assert "verified" in recheck.output
+
+    def test_verify_fix_removes_stale_meta_when_all_files_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+        from datetime import datetime
+
+        from dbn_cache.models import SymbolMeta
+
+        monkeypatch.setenv("DATABENTO_CACHE_DIR", str(tmp_path))
+        base_path = tmp_path / "GLBX.MDP3" / "ES_c_0" / "ohlcv-1m"
+        base_path.mkdir(parents=True)
+
+        meta = SymbolMeta(
+            dataset="GLBX.MDP3",
+            symbol="ES.c.0",
+            stype="continuous",
+            schema="ohlcv-1m",
+            ranges=[DateRange(start=date(2024, 1, 1), end=date(2024, 1, 31))],
+            updated_at=datetime.now(),
+        )
+        meta_path = base_path / "meta.json"
+        with meta_path.open("w") as f:
+            json.dump(meta.model_dump(by_alias=True), f, default=str)
+
+        runner = CliRunner()
+        result = runner.invoke(main, ["verify", "--fix"])
+        assert result.exit_code == 0
+        assert not meta_path.exists()
